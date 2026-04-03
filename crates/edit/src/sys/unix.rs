@@ -146,20 +146,36 @@ pub fn inject_window_size_into_stdin() {
 fn get_window_size() -> (u16, u16) {
     let mut winsz: libc::winsize = unsafe { mem::zeroed() };
 
-    for attempt in 1.. {
-        let ret = unsafe { libc::ioctl(STATE.stdout, libc::TIOCGWINSZ, &raw mut winsz) };
-        if ret == -1 || (winsz.ws_col != 0 && winsz.ws_row != 0) {
-            break;
+    // Try both stdout and stdin — through SSH/ConPTY, one may
+    // fail while the other (reopened from /dev/tty) succeeds.
+    let fds = unsafe { [STATE.stdout, STATE.stdin] };
+
+    for fd in fds {
+        winsz = unsafe { mem::zeroed() };
+
+        for attempt in 1.. {
+            let ret = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut winsz) };
+            if ret == -1 || (winsz.ws_col != 0 && winsz.ws_row != 0) {
+                break;
+            }
+
+            if attempt == 10 {
+                break;
+            }
+
+            // Some terminals are bad emulators and don't report TIOCGWINSZ immediately.
+            thread::sleep(time::Duration::from_millis(10 * attempt));
         }
 
-        if attempt == 10 {
-            winsz.ws_col = 80;
-            winsz.ws_row = 24;
+        if winsz.ws_col != 0 && winsz.ws_row != 0 {
             break;
         }
+    }
 
-        // Some terminals are bad emulators and don't report TIOCGWINSZ immediately.
-        thread::sleep(time::Duration::from_millis(10 * attempt));
+    // If both fds failed, fall back to a sensible default.
+    if winsz.ws_col == 0 || winsz.ws_row == 0 {
+        winsz.ws_col = 80;
+        winsz.ws_row = 24;
     }
 
     (winsz.ws_col, winsz.ws_row)

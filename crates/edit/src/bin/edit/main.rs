@@ -559,6 +559,7 @@ impl Drop for RestoreModes {
 }
 
 fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) -> RestoreModes {
+    // Always enable terminal modes (alt screen, mouse, bracketed paste).
     sys::write_stdout(concat!(
         // 1049: Alternative Screen Buffer
         //   I put the ASB switch in the beginning, just in case the terminal performs
@@ -568,100 +569,121 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
         // 2004: Bracketed Paste Mode
         // 1036: Xterm: "meta sends escape" (Alt keypresses should be encoded with ESC + char)
         "\x1b[?1049h\x1b[?1002;1006;2004h\x1b[?1036h",
-        // OSC 4 color table requests for indices 0 through 15 (base colors).
-        "\x1b]4;0;?;1;?;2;?;3;?;4;?;5;?;6;?;7;?\x07",
-        "\x1b]4;8;?;9;?;10;?;11;?;12;?;13;?;14;?;15;?\x07",
-        // OSC 10 and 11 queries for the current foreground and background colors.
-        "\x1b]10;?\x07\x1b]11;?\x07",
-        // Test whether ambiguous width characters are two columns wide.
-        // We use "…", because it's the most common ambiguous width character we use,
-        // and the old Windows conhost doesn't actually use wcwidth, it measures the
-        // actual display width of the character and assigns it columns accordingly.
-        // We detect it by writing the character and asking for the cursor position.
-        "\r…\x1b[6n",
-        // CSI c reports the terminal capabilities.
-        // It also helps us to detect the end of the responses, because not all
-        // terminals support the OSC queries, but all of them support CSI c.
-        "\x1b[c",
     ));
 
-    let mut done = false;
-    let mut osc_buffer = String::new();
+    // Skip terminal queries over SSH — some terminal/ConPTY combinations
+    // (e.g. stable Windows Terminal over SSH) never relay query responses,
+    // causing setup to hang and the terminal to break.
+    let skip_queries = std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_TTY").is_some();
+
     let mut indexed_colors = framebuffer::DEFAULT_THEME;
     let mut color_responses = 0;
     let mut ambiguous_width = 1;
 
-    while !done {
-        let scratch = scratch_arena(None);
+    if !skip_queries {
+        sys::write_stdout(concat!(
+            // OSC 4 color table requests for indices 0 through 15 (base colors).
+            "\x1b]4;0;?;1;?;2;?;3;?;4;?;5;?;6;?;7;?\x07",
+            "\x1b]4;8;?;9;?;10;?;11;?;12;?;13;?;14;?;15;?\x07",
+            // OSC 10 and 11 queries for the current foreground and background colors.
+            "\x1b]10;?\x07\x1b]11;?\x07",
+            // Test whether ambiguous width characters are two columns wide.
+            // We use "…", because it's the most common ambiguous width character we use,
+            // and the old Windows conhost doesn't actually use wcwidth, it measures the
+            // actual display width of the character and assigns it columns accordingly.
+            // We detect it by writing the character and asking for the cursor position.
+            "\r…\x1b[6n",
+            // CSI c reports the terminal capabilities.
+            // It also helps us to detect the end of the responses, because not all
+            // terminals support the OSC queries, but all of them support CSI c.
+            "\x1b[c",
+        ));
 
-        // We explicitly set a high read timeout, because we're not
-        // waiting for user keyboard input. If we encounter a lone ESC,
-        // it's unlikely to be from a ESC keypress, but rather from a VT sequence.
-        let Some(input) = sys::read_stdin(&scratch, Duration::from_secs(3)) else {
-            break;
-        };
+        let mut done = false;
+        let mut osc_buffer = String::new();
+        let mut attempts = 0;
 
-        let mut vt_stream = vt_parser.parse(&input);
-        while let Some(token) = vt_stream.next() {
-            match token {
-                Token::Csi(csi) => match csi.final_byte {
-                    'c' => done = true,
-                    // CPR (Cursor Position Report) response.
-                    'R' => ambiguous_width = csi.params[1] as CoordType - 1,
-                    _ => {}
-                },
-                Token::Osc { mut data, partial } => {
-                    if partial {
-                        osc_buffer.push_str(data);
-                        continue;
-                    }
-                    if !osc_buffer.is_empty() {
-                        osc_buffer.push_str(data);
-                        data = &osc_buffer;
-                    }
+        while !done {
+            let scratch = scratch_arena(None);
 
-                    let mut splits = data.split_terminator(';');
+            // We explicitly set a high read timeout, because we're not
+            // waiting for user keyboard input. If we encounter a lone ESC,
+            // it's unlikely to be from a ESC keypress, but rather from a VT sequence.
+            let Some(input) = sys::read_stdin(&scratch, Duration::from_secs(3)) else {
+                break;
+            };
 
-                    let color = match splits.next().unwrap_or("") {
-                        // The response is `4;<color>;rgb:<r>/<g>/<b>`.
-                        "4" => match splits.next().unwrap_or("").parse::<usize>() {
-                            Ok(val) if val < 16 => &mut indexed_colors[val],
-                            _ => continue,
-                        },
-                        // The response is `10;rgb:<r>/<g>/<b>`.
-                        "10" => &mut indexed_colors[IndexedColor::Foreground as usize],
-                        // The response is `11;rgb:<r>/<g>/<b>`.
-                        "11" => &mut indexed_colors[IndexedColor::Background as usize],
-                        _ => continue,
-                    };
-
-                    let color_param = splits.next().unwrap_or("");
-                    if !color_param.starts_with("rgb:") {
-                        continue;
-                    }
-
-                    let mut iter = color_param[4..].split_terminator('/');
-                    let rgb_parts = [(); 3].map(|_| iter.next().unwrap_or("0"));
-                    let mut rgb = 0;
-
-                    for part in rgb_parts {
-                        if part.len() == 2 || part.len() == 4 {
-                            let Ok(mut val) = usize::from_str_radix(part, 16) else {
-                                continue;
-                            };
-                            if part.len() == 4 {
-                                // Round from 16 bits to 8 bits.
-                                val = (val * 0xff + 0x7fff) / 0xffff;
-                            }
-                            rgb = (rgb >> 8) | ((val as u32) << 16);
-                        }
-                    }
-
-                    *color = StraightRgba::from_le(rgb | 0xff000000);
-                    color_responses += 1;
-                    osc_buffer.clear();
+            if input.is_empty() {
+                attempts += 1;
+                if attempts >= 2 {
+                    break;
                 }
-                _ => {}
+                continue;
+            }
+
+            let mut vt_stream = vt_parser.parse(&input);
+            while let Some(token) = vt_stream.next() {
+                match token {
+                    Token::Csi(csi) => match csi.final_byte {
+                        'c' => done = true,
+                        // CPR (Cursor Position Report) response.
+                        'R' => ambiguous_width = csi.params[1] as CoordType - 1,
+                        _ => {}
+                    },
+                    Token::Osc { mut data, partial } => {
+                        if partial {
+                            osc_buffer.push_str(data);
+                            continue;
+                        }
+                        if !osc_buffer.is_empty() {
+                            osc_buffer.push_str(data);
+                            data = &osc_buffer;
+                        }
+
+                        let mut splits = data.split_terminator(';');
+
+                        let color = match splits.next().unwrap_or("") {
+                            // The response is `4;<color>;rgb:<r>/<g>/<b>`.
+                            "4" => match splits.next().unwrap_or("").parse::<usize>() {
+                                Ok(val) if val < 16 => &mut indexed_colors[val],
+                                _ => continue,
+                            },
+                            // The response is `10;rgb:<r>/<g>/<b>`.
+                            "10" => &mut indexed_colors[IndexedColor::Foreground as usize],
+                            // The response is `11;rgb:<r>/<g>/<b>`.
+                            "11" => &mut indexed_colors[IndexedColor::Background as usize],
+                            _ => continue,
+                        };
+
+                        let color_param = splits.next().unwrap_or("");
+                        if !color_param.starts_with("rgb:") {
+                            continue;
+                        }
+
+                        let mut iter = color_param[4..].split_terminator('/');
+                        let rgb_parts = [(); 3].map(|_| iter.next().unwrap_or("0"));
+                        let mut rgb = 0;
+
+                        for part in rgb_parts {
+                            if part.len() == 2 || part.len() == 4 {
+                                let Ok(mut val) = usize::from_str_radix(part, 16) else {
+                                    continue;
+                                };
+                                if part.len() == 4 {
+                                    // Round from 16 bits to 8 bits.
+                                    val = (val * 0xff + 0x7fff) / 0xffff;
+                                }
+                                rgb = (rgb >> 8) | ((val as u32) << 16);
+                            }
+                        }
+
+                        *color = StraightRgba::from_le(rgb | 0xff000000);
+                        color_responses += 1;
+                        osc_buffer.clear();
+                    }
+                    _ => {}
+                }
             }
         }
     }
