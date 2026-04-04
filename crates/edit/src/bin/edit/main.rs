@@ -13,7 +13,7 @@ mod state;
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, process};
 
 use draw_editor::*;
@@ -618,24 +618,29 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser, 
 
         let mut done = false;
         let mut osc_buffer = String::new();
-        let mut attempts = 0;
+        // Use a total deadline so that slow-trickling responses from broken
+        // ConPTY can't keep the loop alive indefinitely (each individual
+        // read would reset a per-read timeout, but the DA1 sentinel may
+        // never arrive).
+        let deadline = Instant::now() + Duration::from_secs(3);
 
         while !done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+
             let scratch = scratch_arena(None);
 
             // We explicitly set a high read timeout, because we're not
             // waiting for user keyboard input. If we encounter a lone ESC,
             // it's unlikely to be from a ESC keypress, but rather from a VT sequence.
-            let Some(input) = sys::read_stdin(&scratch, Duration::from_secs(3)) else {
+            let Some(input) = sys::read_stdin(&scratch, remaining.min(Duration::from_secs(3))) else {
                 break;
             };
 
             if input.is_empty() {
-                attempts += 1;
-                if attempts >= 2 {
-                    break;
-                }
-                continue;
+                break;
             }
 
             let mut vt_stream = vt_parser.parse(&input);
