@@ -314,10 +314,10 @@ fn print_help() {
         "    -h, --help                Print this help message\n",
         "    -v, --version             Print the version number\n",
         "    --no-terminal-queries     Skip terminal color/capability queries on startup.\n",
-        "                              Use this over SSH if the editor hangs or shows garbage.\n",
+        "                              Use this if the editor hangs or shows garbage,\n",
+        "                              e.g. over SSH with older Windows Terminal/ConPTY.\n",
         "                              The editor will use default colors instead of the\n",
-        "                              terminal's color scheme. Automatically enabled when\n",
-        "                              SSH_CONNECTION or SSH_TTY is set.\n",
+        "                              terminal's color scheme.\n",
         "\n",
         "Arguments:\n",
         "    FILE[:LINE[:COLUMN]]    The file to open, optionally with line and column (e.g., foo.txt:123:45)\n",
@@ -587,13 +587,11 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser, 
         "\x1b[?1049h\x1b[?1002;1006;2004h\x1b[?1036h",
     ));
 
-    // Skip terminal queries when explicitly requested via --no-terminal-queries,
-    // or over SSH — some terminal/ConPTY combinations (e.g. stable Windows
-    // Terminal over SSH) never relay query responses, causing setup to hang
-    // and the terminal to break.
-    let skip_queries = no_terminal_queries
-        || std::env::var_os("SSH_CONNECTION").is_some()
-        || std::env::var_os("SSH_TTY").is_some();
+    // Skip terminal queries when explicitly requested via --no-terminal-queries.
+    // Some terminal/ConPTY combinations (e.g. stable Windows Terminal over SSH)
+    // never relay query responses, causing setup to hang and the terminal to
+    // break. Users in those environments can pass this flag as a workaround.
+    let skip_queries = no_terminal_queries;
 
     let mut indexed_colors = framebuffer::DEFAULT_THEME;
     let mut color_responses = 0;
