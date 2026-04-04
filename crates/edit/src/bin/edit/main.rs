@@ -71,7 +71,8 @@ fn run() -> apperr::Result<()> {
     localization::init();
 
     let mut state = State::new()?;
-    if handle_args(&mut state)? {
+    let args = handle_args(&mut state)?;
+    if args.exit_early {
         return Ok(());
     }
 
@@ -90,7 +91,7 @@ fn run() -> apperr::Result<()> {
     let mut input_parser = input::Parser::new();
     let mut tui = Tui::new()?;
 
-    let _restore = setup_terminal(&mut tui, &mut state, &mut vt_parser);
+    let _restore = setup_terminal(&mut tui, &mut state, &mut vt_parser, args.no_terminal_queries);
 
     state.menubar_color_bg = tui.indexed(IndexedColor::Background).oklab_blend(tui.indexed_alpha(
         IndexedColor::BrightBlue,
@@ -234,12 +235,18 @@ fn run() -> apperr::Result<()> {
 }
 
 // Returns true if the application should exit early.
-fn handle_args(state: &mut State) -> apperr::Result<bool> {
+struct ArgsResult {
+    exit_early: bool,
+    no_terminal_queries: bool,
+}
+
+fn handle_args(state: &mut State) -> apperr::Result<ArgsResult> {
     let scratch = scratch_arena(None);
     let mut paths = BVec::empty();
     let cwd = env::current_dir()?;
     let mut dir = None;
     let mut parse_args = true;
+    let mut no_terminal_queries = false;
 
     // The best CLI argument parser in the world.
     for arg in env::args_os().skip(1) {
@@ -254,11 +261,15 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
             }
             if arg == "-h" || arg == "--help" || (cfg!(windows) && arg == "/?") {
                 print_help();
-                return Ok(true);
+                return Ok(ArgsResult { exit_early: true, no_terminal_queries: false });
             }
             if arg == "-v" || arg == "--version" {
                 print_version();
-                return Ok(true);
+                return Ok(ArgsResult { exit_early: true, no_terminal_queries: false });
+            }
+            if arg == "--no-terminal-queries" {
+                no_terminal_queries = true;
+                continue;
             }
         }
 
@@ -293,15 +304,20 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
     }
 
     state.file_picker_pending_dir = DisplayablePathBuf::from_path(dir.unwrap_or(cwd));
-    Ok(false)
+    Ok(ArgsResult { exit_early: false, no_terminal_queries })
 }
 
 fn print_help() {
     sys::write_stdout(concat!(
         "Usage: edit [OPTIONS] [FILE[:LINE[:COLUMN]]]\n",
         "Options:\n",
-        "    -h, --help       Print this help message\n",
-        "    -v, --version    Print the version number\n",
+        "    -h, --help                Print this help message\n",
+        "    -v, --version             Print the version number\n",
+        "    --no-terminal-queries     Skip terminal color/capability queries on startup.\n",
+        "                              Use this over SSH if the editor hangs or shows garbage.\n",
+        "                              The editor will use default colors instead of the\n",
+        "                              terminal's color scheme. Automatically enabled when\n",
+        "                              SSH_CONNECTION or SSH_TTY is set.\n",
         "\n",
         "Arguments:\n",
         "    FILE[:LINE[:COLUMN]]    The file to open, optionally with line and column (e.g., foo.txt:123:45)\n",
@@ -558,7 +574,7 @@ impl Drop for RestoreModes {
     }
 }
 
-fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) -> RestoreModes {
+fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser, no_terminal_queries: bool) -> RestoreModes {
     // Always enable terminal modes (alt screen, mouse, bracketed paste).
     sys::write_stdout(concat!(
         // 1049: Alternative Screen Buffer
@@ -571,10 +587,12 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
         "\x1b[?1049h\x1b[?1002;1006;2004h\x1b[?1036h",
     ));
 
-    // Skip terminal queries over SSH — some terminal/ConPTY combinations
-    // (e.g. stable Windows Terminal over SSH) never relay query responses,
-    // causing setup to hang and the terminal to break.
-    let skip_queries = std::env::var_os("SSH_CONNECTION").is_some()
+    // Skip terminal queries when explicitly requested via --no-terminal-queries,
+    // or over SSH — some terminal/ConPTY combinations (e.g. stable Windows
+    // Terminal over SSH) never relay query responses, causing setup to hang
+    // and the terminal to break.
+    let skip_queries = no_terminal_queries
+        || std::env::var_os("SSH_CONNECTION").is_some()
         || std::env::var_os("SSH_TTY").is_some();
 
     let mut indexed_colors = framebuffer::DEFAULT_THEME;
