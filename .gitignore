@@ -3,3 +3,6 @@
 *.profraw
 lcov.info
 target
+
+.gemini/
+gha-creds-*.json
